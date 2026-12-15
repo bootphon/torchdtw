@@ -11,7 +11,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.library import opcheck
 
 import torchdtw
-from torchdtw import soft_dtw, soft_dtw_batch
+from torchdtw import dtw_path, soft_dtw, soft_dtw_batch, soft_dtw_path
 
 from .conftest import BATCH, HIGH_MINUS_LOW, LOW, assert_equal, make_tensor
 from .reference import reference_cost
@@ -737,3 +737,98 @@ def test_opcheck_normalize(device: str) -> None:
             torch.ops.torchdtw.soft_dtw_backward.default,
             (torch.rand_like(cost), d, R, lengths, None, 0.5, symmetric, True),
         )
+
+
+def soft_path_batch(device: str, b: int = 8, n: int = 40, m: int = 30, seed: int = 0) -> tuple:
+    """A float64 batch of B pairs with lengths from 1 to the padded sizes, and its mask of valid cells."""
+    g = torch.Generator().manual_seed(seed)
+    d = torch.rand(b, n, m, dtype=torch.float64, generator=g)
+    sx = torch.randint(1, n + 1, (b,), generator=g)
+    sy = torch.randint(1, m + 1, (b,), generator=g)
+    valid = (torch.arange(n)[:, None] < sx[:, None, None]) & (torch.arange(m) < sy[:, None, None])
+    return d.to(device), sx.to(device), sy.to(device), valid.to(device)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.requires_gpu)])
+@pytest.mark.parametrize("bandwidth", [-1, 2])
+@pytest.mark.parametrize("normalize", [False, True])
+def test_soft_dtw_path_is_gradient(device: str, bandwidth: int, normalize: bool) -> None:
+    """The expected alignment is the gradient of the unnormalized cost, and the cost is soft_dtw's."""
+    d, sx, sy, valid = soft_path_batch(device)
+    alignment, cost = soft_dtw_path(d, sx, sy, gamma=0.5, bandwidth=bandwidth, normalize=normalize)
+    assert alignment.shape == d.shape
+    assert alignment.dtype == d.dtype
+    assert not alignment.requires_grad
+    assert_equal(cost, soft_dtw(d, sx, sy, gamma=0.5, bandwidth=bandwidth, normalize=normalize))
+    dg = d.clone().requires_grad_()
+    soft_dtw(dg, sx, sy, gamma=0.5, bandwidth=bandwidth).sum().backward()
+    assert_equal(alignment, dg.grad)
+    assert ((alignment >= 0) & (alignment <= 1 + 1e-12)).all()
+    assert_equal(alignment[~valid], torch.zeros_like(alignment[~valid]))
+    corners = alignment[torch.arange(d.size(0), device=device), sx - 1, sy - 1]
+    torch.testing.assert_close(corners, torch.ones_like(corners))
+    torch.testing.assert_close(alignment[:, 0, 0], torch.ones_like(corners))
+    if bandwidth >= 0:
+        for b in range(d.size(0)):
+            n, m = int(sx[b]), int(sy[b])
+            for i in range(n):
+                for j in range(m):
+                    if not reference_in_band(i, j, n, m, bandwidth):
+                        assert alignment[b, i, j] == 0
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.requires_gpu)])
+def test_soft_dtw_path_small_gamma_is_dtw_path(device: str) -> None:
+    """As gamma tends to 0, the expected alignment tends to the path of dtw_path (no near-ties in this batch)."""
+    d, sx, sy, _ = soft_path_batch(device)
+    alignment, _ = soft_dtw_path(d, sx, sy, gamma=1e-4)
+    path, _ = dtw_path(d, sx, sy)
+    torch.testing.assert_close(alignment, path.to(alignment.dtype), rtol=0, atol=1e-9)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.requires_gpu)])
+def test_soft_dtw_path_single_pair(device: str) -> None:
+    """2D distances are a single pair: the same alignment and cost as in a batch of one."""
+    d = torch.rand(5, 7, dtype=torch.float32, device=device)
+    alignment, cost = soft_dtw_path(d, gamma=0.5)
+    expected = soft_dtw_path(d[None], gamma=0.5)
+    assert alignment.shape == (5, 7)
+    assert cost.shape == ()
+    assert_equal(alignment, expected[0][0])
+    assert_equal(cost, expected[1][0])
+
+
+@pytest.mark.requires_gpu
+def test_soft_dtw_path_cpu_cuda_parity() -> None:
+    """CPU and CUDA give the same expected alignments."""
+    d, sx, sy, _ = soft_path_batch("cpu", seed=1)
+    cpu = soft_dtw_path(d, sx, sy, gamma=0.1)
+    cuda = soft_dtw_path(d.cuda(), sx.cuda(), sy.cuda(), gamma=0.1)
+    torch.testing.assert_close(cuda[0].cpu(), cpu[0])
+    torch.testing.assert_close(cuda[1].cpu(), cpu[1])
+
+
+def test_soft_dtw_path_validation() -> None:
+    """soft_dtw_path takes 2D or 3D floating distances, and lengths only with 3D ones."""
+    for shape in [(2,), (1, 1, 2, 2)]:
+        with pytest.raises(RuntimeError, match="2D or 3D"):
+            soft_dtw_path(torch.rand(shape))
+    with pytest.raises(RuntimeError, match="only accepted with 3D"):
+        soft_dtw_path(torch.rand(2, 2), torch.tensor([2]))
+    with pytest.raises(RuntimeError, match="float16, bfloat16, float32 or float64"):
+        soft_dtw_path(torch.ones(2, 2, dtype=torch.int32))
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param("cpu", marks=pytest.mark.skipif(sys.platform == "win32", reason="Inductor needs cl on Windows")),
+        pytest.param("cuda", marks=pytest.mark.requires_gpu),
+    ],
+)
+def test_soft_dtw_path_compile(device: str) -> None:
+    """soft_dtw_path compiles with fullgraph=True."""
+    d, sx, sy, _ = soft_path_batch(device)
+    compiled = torch.compile(soft_dtw_path, fullgraph=True)
+    for actual, expected in zip(compiled(d, sx, sy, gamma=0.5), soft_dtw_path(d, sx, sy, gamma=0.5), strict=True):
+        assert_equal(actual, expected)

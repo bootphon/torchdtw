@@ -46,18 +46,45 @@ def dtw(
     return torch.ops.torchdtw.dtw.optional_lengths(distances, sx, sy, normalize)
 
 
-def dtw_path(distances: torch.Tensor) -> torch.Tensor:
-    """Compute the DTW path of the given ``distances`` 2D tensor.
+def dtw_path(
+    distances: torch.Tensor,
+    sx: torch.Tensor | None = None,
+    sy: torch.Tensor | None = None,
+    *,
+    normalize: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute the DTW path and cost of a pair of sequences, or of each pair in a batch of independent pairs.
 
-    No CUDA variant or batched implementation are provided for now. Use ``+inf`` to mask forbidden alignments.
-    NaN distances are unsupported and give an unspecified path.
+    The ``path`` is a boolean tensor of the same shape as ``distances``, with ``True`` on the cells of the
+    warping path. A warping path only moves right, down, or diagonally.
+    ``path.nonzero()`` gives the indices ``(i, j)`` of a 2D path, from ``(0, 0)`` to ``(N - 1, M - 1)``,
+    and ``(b, i, j)`` for 3D ``distances``, pair after pair. ``path.sum((-2, -1))`` gives the path lengths.
+    With 3D ``distances``, only the ``(sx[b], sy[b])`` sub-block of each pair is read.
+    Use ``+inf`` to mask forbidden alignments. NaN distances are unsupported and give an unspecified path.
 
-    :param distances: A 2D tensor of shape (n, m) with the pairwise distances between two sequences.
-    :returns: A 2D tensor of shape (*, 2) with the indices of the path, from (0, 0) to (n - 1, m - 1).
+    :param distances: A 2D tensor of shape (N, M) with the pairwise distances between the frames of two sequences,
+        or a 3D tensor of shape (B, N, M) for B independent pairs.
+    :param sx: An optional 1D integer tensor of shape (B,) with the lengths of the first sequences, at most N.
+        Defaults to N. Only with 3D ``distances``.
+    :param sy: An optional 1D integer tensor of shape (B,) with the lengths of the second sequences, at most M.
+        Defaults to M. Only with 3D ``distances``.
+    :param normalize: Whether to divide the cost by the length of the warping path.
+    :returns: A tuple ``(path, cost)``: ``path`` is a boolean tensor of the shape of ``distances``, ``False`` beyond
+        the lengths and for empty pairs, and ``cost`` is the cost given by ``dtw``.
     """
-    if distances.ndim != 2:
-        raise RankError("2D", distances.ndim)
-    return torch.ops.torchdtw.dtw_path.default(distances.cpu()).to(distances.device)
+    ndim = distances.ndim
+    if ndim == 2 and (sx is not None or sy is not None):
+        raise SinglePairLengthsError
+    if ndim not in {2, 3}:
+        raise RankError("2D or 3D", ndim)
+    check_no_cuda_on_windows(distances)
+    if distances.requires_grad:
+        distances = distances.detach()
+    if ndim == 2:
+        return torch.ops.torchdtw.dtw_path.default(distances, normalize)
+    if sx is not None and sy is not None:
+        return torch.ops.torchdtw.dtw_path.lengths(distances, sx, sy, normalize)
+    return torch.ops.torchdtw.dtw_path.optional_lengths(distances, sx, sy, normalize)
 
 
 def dtw_batch(
@@ -156,19 +183,25 @@ def _(
 
 
 @torch.library.register_fake("torchdtw::dtw_path")
-def _(distances: torch.Tensor) -> torch.Tensor:
+def _(distances: torch.Tensor, normalize: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
     """Register the FakeTensor kernel for dtw_path, for compatibility with torch.compile."""
     torch._check(distances.ndim == 2, lambda: "distances must be a 2D tensor")
     torch._check(distances.dtype in _DISTANCES_DTYPES, lambda: f"dtw not implemented for {distances.dtype}")
-    n, m = distances.shape
-    if isinstance(n, int) and isinstance(m, int):
-        if n == 0 or m == 0:  # An empty pair has an empty path.
-            return distances.new_empty((0, 2), dtype=torch.long)
-        path_len = torch.library.get_ctx().new_dynamic_size(min=max(n, m), max=n + m - 1)
-    else:  # new_dynamic_size only takes static bounds
-        path_len = torch.library.get_ctx().new_dynamic_size()
-        torch._check(path_len <= n + m - 1)
-    return distances.new_empty((path_len, 2), dtype=torch.long)
+    path = torch.empty(distances.shape, dtype=torch.bool, device=distances.device)
+    return path, torch.empty((), dtype=distances.dtype, device=distances.device)
+
+
+@torch.library.register_fake("torchdtw::dtw_path.lengths")
+@torch.library.register_fake("torchdtw::dtw_path.optional_lengths")
+def _(
+    distances: torch.Tensor, sx: torch.Tensor | None, sy: torch.Tensor | None, normalize: bool = True
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Register the FakeTensor kernel for 3D dtw_path, for compatibility with torch.compile."""
+    torch._check(distances.ndim == 3, lambda: "distances must be a 3D tensor")
+    torch._check(distances.dtype in _DISTANCES_DTYPES, lambda: f"dtw not implemented for {distances.dtype}")
+    check_lengths_tensors(distances, sx, sy, distances.shape[0], distances.shape[0])
+    path = torch.empty(distances.shape, dtype=torch.bool, device=distances.device)
+    return path, torch.empty((distances.shape[0],), dtype=distances.dtype, device=distances.device)
 
 
 @torch.library.register_fake("torchdtw::dtw_batch")

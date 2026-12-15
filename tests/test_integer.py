@@ -131,4 +131,6 @@ def test_dtw_int16_long_cpu_path(n: int) -> None:
     d = torch.full((n, 2), value, dtype=torch.int16)
     assert_equal(dtw(d), torch.tensor(value, dtype=torch.int16))
     assert_equal(dtw_batch(d[None, None]), torch.full((1, 1), value, dtype=torch.int16))
-    assert dtw_path(d).shape == (n + 1, 2)
+    path, cost = dtw_path(d)
+    assert path.sum() == n + 1
+    assert_equal(cost, torch.tensor(value, dtype=torch.int16))

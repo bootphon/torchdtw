@@ -103,5 +103,5 @@ def test_unnormalized_cost_matches_reference(device: str, n: int, m: int, x: int
 def test_dtw_hand_examples_unnormalized(matrix: list[list[float]], expected: float) -> None:
     """Without normalization, the hand examples give their corner cost: the normalized cost times the path length."""
     d = torch.tensor(matrix, dtype=torch.float64)
-    path_len = len(dtw_path(d))
+    path_len = int(dtw_path(d)[0].sum())
     assert_equal(dtw(d, normalize=False), torch.tensor(expected * path_len, dtype=torch.float64))

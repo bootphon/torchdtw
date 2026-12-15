@@ -115,36 +115,93 @@ Tensor dtw_cpu(const Tensor& distances, bool normalize) {
   return out;
 }
 
-template <typename cost_t> static int64_t write_dtw_path(const cost_t* cost, int64_t N, int64_t M, int64_t* path) {
-  int64_t start = N + M - 1;
-  trace_dtw_path(cost, N, M, [&](int64_t i, int64_t j) {
-    start--;
-    path[2 * start] = i;
-    path[2 * start + 1] = j;
+template <typename scalar_t, typename acc, bool normalize>
+static scalar_t compute_dtw_path(
+    const TensorAccessor<const scalar_t, 2>& distances_a, int64_t N, int64_t M, std::vector<acc>& workspace, bool* path,
+    int64_t rows, int64_t ld) {
+  std::fill(path, path + rows * ld, false);
+  if (N <= 0 || M <= 0)
+    return scalar_t(0);
+  if (static_cast<int64_t>(workspace.size()) < N * M)
+    workspace.resize(N * M);
+  compute_dtw_cost<scalar_t, acc>(distances_a, N, M, workspace.data());
+  int64_t path_len = 0;
+  trace_dtw_path(workspace.data(), N, M, [&](int64_t i, int64_t j) {
+    path[i * ld + j] = true;
+    path_len++;
   });
-  const int64_t length = N + M - 1 - start;
-  for (int64_t k = 0; k < 2 * length; k++)
-    path[k] = path[2 * start + k];
-  return length;
+  if constexpr (!normalize)
+    return static_cast<scalar_t>(workspace[N * M - 1]);
+  return normalized_cost<scalar_t>(workspace[N * M - 1], path_len);
 }
 
-Tensor dtw_path_cpu(const Tensor& distances) {
+std::tuple<Tensor, Tensor> dtw_path_cpu(const Tensor& distances, bool normalize) {
   STD_TORCH_CHECK(distances.dim() == 2, "distances must be a 2D tensor");
   const int64_t N = distances.size(0);
   const int64_t M = distances.size(1);
-  const bool empty = N == 0 || M == 0; // An empty pair has an empty path.
-  Tensor out = torch::stable::new_empty(distances, {empty ? 0 : N + M - 1, 2}, torch::headeronly::ScalarType::Long);
-  int64_t length = 0;
+  Tensor path = torch::stable::new_empty(distances, {N, M}, torch::headeronly::ScalarType::Bool);
+  Tensor cost = torch::stable::new_empty(distances, torch::headeronly::IntHeaderOnlyArrayRef());
   dispatch_dtw(distances.scalar_type(), [&]<typename scalar_t>() {
-    if (empty)
-      return;
     dispatch_acc<scalar_t>(N + M - 1, [&]<typename acc>() {
-      std::vector<acc> cost(N * M);
-      compute_dtw_cost<scalar_t, acc>(accessor<const scalar_t, 2>(distances), N, M, cost.data());
-      length = write_dtw_path(cost.data(), N, M, reinterpret_cast<int64_t*>(out.data_ptr()));
+      thread_local std::vector<acc> cached;
+      std::vector<acc> temporary;
+      auto& workspace = N * M <= (1 << 20) / static_cast<int64_t>(sizeof(acc)) ? cached : temporary;
+      const auto distances_a = accessor<const scalar_t, 2>(distances);
+      bool* const path_data = reinterpret_cast<bool*>(path.data_ptr());
+      *reinterpret_cast<scalar_t*>(cost.data_ptr()) =
+          normalize ? compute_dtw_path<scalar_t, acc, true>(distances_a, N, M, workspace, path_data, N, M)
+                    : compute_dtw_path<scalar_t, acc, false>(distances_a, N, M, workspace, path_data, N, M);
     });
   });
-  return torch::stable::narrow(out, 0, 0, length);
+  return {path, cost};
+}
+
+template <typename distances_t, typename acc, bool normalize>
+static void dtw_path_cpu_impl(
+    Tensor& path, Tensor& cost, const Tensor& pairs, torch::headeronly::IntHeaderOnlyArrayRef sizes, const Lengths sx,
+    const Lengths sy) {
+  check_lengths(sx, sy, sizes[0], sizes[0], sizes[2], sizes[3]);
+  const auto distances_a = accessor<const distances_t, 4>(pairs);
+  bool* const path_data = reinterpret_cast<bool*>(path.data_ptr());
+  distances_t* const cost_data = reinterpret_cast<distances_t*>(cost.data_ptr());
+  const int64_t s1 = sizes[2];
+  const int64_t s2 = sizes[3];
+  parallel_pairs<acc>(sizes[0], 1, false, false, [&](int64_t x, int64_t y, std::vector<acc>& workspace) {
+    cost_data[x] = compute_dtw_path<distances_t, acc, normalize>(
+        distances_a[x][0], sx[x], sy[sy.pair_index(x, y)], workspace, path_data + x * s1 * s2, s1, s2);
+  });
+}
+
+static std::tuple<Tensor, Tensor>
+dtw_path_batch_cpu(const Tensor& distances, const Tensor* sx, const Tensor* sy, bool normalize) {
+  return dtw_path_op(
+      distances,
+      sx,
+      sy,
+      [&]<typename distances_t>(
+          Tensor& path,
+          Tensor& cost,
+          const Tensor& pairs,
+          torch::headeronly::IntHeaderOnlyArrayRef sizes,
+          const Lengths& sx_l,
+          const Lengths& sy_l) {
+        dispatch_acc<distances_t>(sizes[2] + sizes[3] - 1, [&]<typename acc>() {
+          if (normalize)
+            dtw_path_cpu_impl<distances_t, acc, true>(path, cost, pairs, sizes, sx_l, sy_l);
+          else
+            dtw_path_cpu_impl<distances_t, acc, false>(path, cost, pairs, sizes, sx_l, sy_l);
+        });
+      });
+}
+
+std::tuple<Tensor, Tensor>
+dtw_path_lengths_cpu(const Tensor& distances, const Tensor& sx, const Tensor& sy, bool normalize) {
+  return dtw_path_batch_cpu(distances, &sx, &sy, normalize);
+}
+
+std::tuple<Tensor, Tensor> dtw_path_optional_lengths_cpu(
+    const Tensor& distances, const std::optional<Tensor>& sx, const std::optional<Tensor>& sy, bool normalize) {
+  return dtw_path_batch_cpu(distances, optional_ptr(sx), optional_ptr(sy), normalize);
 }
 
 template <typename distances_t, typename acc, bool normalize>
@@ -213,7 +270,9 @@ STABLE_TORCH_LIBRARY(torchdtw, m) {
   m.def("dtw(Tensor distances, bool normalize=True) -> Tensor");
   m.def("dtw.lengths(Tensor distances, Tensor sx, Tensor sy, bool normalize=True) -> Tensor");
   m.def("dtw.optional_lengths(Tensor distances, Tensor? sx, Tensor? sy, bool normalize=True) -> Tensor");
-  m.def("dtw_path(Tensor distances) -> Tensor");
+  m.def("dtw_path(Tensor distances, bool normalize=True) -> (Tensor, Tensor)");
+  m.def("dtw_path.lengths(Tensor distances, Tensor sx, Tensor sy, bool normalize=True) -> (Tensor, Tensor)");
+  m.def("dtw_path.optional_lengths(Tensor distances, Tensor? sx, Tensor? sy, bool normalize=True) -> (Tensor, Tensor)");
   m.def("dtw_batch(Tensor distances, Tensor sx, Tensor sy, bool symmetric, bool normalize=True) -> Tensor");
   m.def(
       "dtw_batch.optional_lengths(Tensor distances, Tensor? sx, Tensor? sy, bool symmetric, bool normalize=True) -> "
@@ -225,6 +284,8 @@ STABLE_TORCH_LIBRARY_IMPL(torchdtw, CPU, m) {
   m.impl("dtw.lengths", &TORCH_BOX(dtw_lengths_cpu));
   m.impl("dtw.optional_lengths", &TORCH_BOX(dtw_optional_lengths_cpu));
   m.impl("dtw_path", &TORCH_BOX(dtw_path_cpu));
+  m.impl("dtw_path.lengths", &TORCH_BOX(dtw_path_lengths_cpu));
+  m.impl("dtw_path.optional_lengths", &TORCH_BOX(dtw_path_optional_lengths_cpu));
   m.impl("dtw_batch", &TORCH_BOX(dtw_batch_lengths_cpu));
   m.impl("dtw_batch.optional_lengths", &TORCH_BOX(dtw_batch_optional_lengths_cpu));
 }

@@ -32,7 +32,7 @@ def test_dtw_inf_finite_channel_is_followed() -> None:
     """A finite diagonal channel surrounded by inf gives the finite cost of that channel."""
     d = torch.tensor([[1.0, INF, INF], [INF, 1.0, INF], [INF, INF, 1.0]], dtype=torch.float64)
     assert_equal(dtw(d), torch.tensor(1.0, dtype=torch.float64))
-    assert_equal(dtw_path(d), torch.tensor([[0, 0], [1, 1], [2, 2]], dtype=torch.long))
+    assert_equal(dtw_path(d)[0].nonzero(), torch.tensor([[0, 0], [1, 1], [2, 2]], dtype=torch.long))
 
 
 def test_dtw_inf_off_path_is_ignored() -> None:
@@ -55,7 +55,7 @@ def test_dtw_path_inf_mask_matches_reference() -> None:
     """dtw_path routes around inf exactly as the reference traceback does."""
     d = torch.tensor([[1.0, 1.0, INF], [INF, 1.0, INF], [INF, 1.0, 1.0]], dtype=torch.float64)
     expected = torch.tensor(reference_path(reference_cost(d.numpy())), dtype=torch.long)
-    assert_equal(dtw_path(d), expected)
+    assert_equal(dtw_path(d)[0].nonzero(), expected)
 
 
 @pytest.mark.requires_gpu

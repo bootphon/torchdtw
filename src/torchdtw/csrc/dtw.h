@@ -5,6 +5,7 @@
 #include <torch/csrc/stable/ops.h>
 #include <torch/csrc/stable/tensor.h>
 #include <torch/headeronly/util/Exception.h>
+#include <tuple>
 #include <type_traits>
 
 namespace torchdtw {
@@ -48,6 +49,21 @@ dtw_batch_op(const Tensor& distances, const Tensor* sx, const Tensor* sy, bool p
   if (paired)
     out = torch::stable::view(out, {sizes[0]});
   return out;
+}
+
+template <typename Run>
+std::tuple<Tensor, Tensor> dtw_path_op(const Tensor& distances, const Tensor* sx, const Tensor* sy, const Run& run) {
+  STD_TORCH_CHECK(distances.dim() == 3, "distances must be a 3D tensor");
+  check_lengths_tensors(distances, sx, sy, distances.size(0), distances.size(0));
+  const Tensor pairs = as_all_pairs(distances);
+  const torch::headeronly::IntHeaderOnlyArrayRef sizes = pairs.sizes();
+  Tensor path = torch::stable::new_empty(distances, distances.sizes(), torch::headeronly::ScalarType::Bool);
+  Tensor cost = torch::stable::new_empty(distances, {sizes[0]});
+  dispatch_dtw(distances.scalar_type(), [&]<typename distances_t>() {
+    run.template operator()<distances_t>(
+        path, cost, pairs, sizes, make_lengths(sx, sizes[2]), make_lengths(sy, sizes[3], true));
+  });
+  return {path, cost};
 }
 
 } // namespace torchdtw

@@ -24,7 +24,7 @@ def _batch(n: int = 2, m: int = 2, x: int = 3, y: int = 3) -> tuple[torch.Tensor
     return d, sx, sy
 
 
-@pytest.mark.parametrize(("op", "ndims"), [(dtw, (2, 3)), (dtw_path, (2,)), (dtw_batch, (4,))])
+@pytest.mark.parametrize(("op", "ndims"), [(dtw, (2, 3)), (dtw_path, (2, 3)), (dtw_batch, (4,))])
 def test_dtw_rank_error(op, ndims: tuple[int, ...]) -> None:
     """Dtw / dtw_path / dtw_batch reject distances of the wrong rank in Python, with the RankError of soft-DTW."""
     expected = " or ".join(f"{ndim}D" for ndim in ndims)
@@ -38,7 +38,7 @@ def test_dtw_rank_error(op, ndims: tuple[int, ...]) -> None:
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.int32, torch.uint8])
 @pytest.mark.parametrize("shape", [(0, 3), (3, 0), (0, 0)])
 def test_dtw_empty(shape: tuple[int, int], dtype: torch.dtype, device: str) -> None:
-    """An empty 2D input is an empty pair: dtw is 0 as in dtw_batch and soft_dtw, and dtw_path is empty."""
+    """An empty 2D input is an empty pair: dtw is 0 as in dtw_batch and soft_dtw, and dtw_path all False."""
     d = torch.empty(shape, dtype=dtype, device=device)
     for normalize in (True, False):
         cost = dtw(d, normalize=normalize)
@@ -47,10 +47,11 @@ def test_dtw_empty(shape: tuple[int, int], dtype: torch.dtype, device: str) -> N
         assert cost.device == d.device
         assert_equal(cost, dtw_batch(d[None, None], normalize=normalize)[0, 0])
         assert_equal(cost, torch.zeros((), dtype=dtype, device=device))
-    path = dtw_path(d)
-    assert path.shape == (0, 2)
-    assert path.dtype == torch.long
+    path, path_cost = dtw_path(d)
+    assert path.shape == shape
+    assert path.dtype == torch.bool
     assert path.device == d.device
+    assert_equal(path_cost, cost)
     if dtype.is_floating_point:
         assert_equal(cost, soft_dtw(d).to(dtype))
 

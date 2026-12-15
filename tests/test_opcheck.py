@@ -111,8 +111,7 @@ def test_opcheck_empty(shape: tuple[int, int], device: str) -> None:
     """The fake dtw and dtw_path kernels accept empty inputs, as the real ones."""
     sample = torch.empty(shape, device=device)
     opcheck(torch.ops.torchdtw.dtw.default, (sample,))
-    if device == "cpu":
-        opcheck(torch.ops.torchdtw.dtw_path.default, (sample,))
+    opcheck(torch.ops.torchdtw.dtw_path.default, (sample,))
 
 
 @pytest.mark.parametrize(
@@ -136,6 +135,36 @@ def test_opcheck_dtw_path(x: int, y: int, low: float, high_minus_low: float) -> 
     """Verify that dtw_path can be torch compiled."""
     sample = make_tensor((x, y), dtype=torch.float32, low=low, high=high_minus_low + low)
     opcheck(torch.ops.torchdtw.dtw_path.default, (sample,))
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.requires_gpu)])
+@given(n=BATCH, x=DIM, y=DIM, low=LOW, high_minus_low=HIGH_MINUS_LOW)
+def test_opcheck_dtw_path_3d(n: int, x: int, y: int, low: float, high_minus_low: float, device: str) -> None:
+    """Verify that 3D dtw_path can be torch compiled, with and without lengths."""
+    sample = make_tensor((n, x, y), dtype=torch.float32, low=low, high=high_minus_low + low, device=device)
+    sx = make_tensor((n,), dtype=torch.int32, low=0, high=x + 1, device=device)
+    sy = make_tensor((n,), dtype=torch.int32, low=0, high=y + 1, device=device)
+    opcheck(torch.ops.torchdtw.dtw_path.lengths, (sample, sx, sy, False))
+    opcheck(torch.ops.torchdtw.dtw_path.optional_lengths, (sample, sx, None))
+    opcheck(torch.ops.torchdtw.dtw_path.optional_lengths, (sample, None, None))
+
+
+@pytest.mark.parametrize(
+    ("args", "match"),
+    [
+        ((torch.empty(3, 4), None, None), "3D"),
+        ((torch.empty(2, 3, 4, dtype=torch.bool), None, None), "not implemented"),
+        ((torch.empty(2, 3, 4), torch.ones(3, dtype=torch.long), None), "sizes must match"),
+        ((torch.empty(2, 3, 4), torch.ones(2), None), "integer dtype"),
+    ],
+)
+def test_fake_dtw_path_3d_rejects_like_cpu(args: tuple, match: str) -> None:
+    """The fake 3D dtw_path kernel rejects the same invalid inputs as the CPU kernel."""
+    op = torch.ops.torchdtw.dtw_path.optional_lengths
+    with pytest.raises(RuntimeError, match=match):
+        op(*args)
+    with FakeTensorMode() as mode, pytest.raises(RuntimeError, match=match):
+        op(*(mode.from_tensor(a) if isinstance(a, torch.Tensor) else a for a in args))
 
 
 @pytest.mark.parametrize(

@@ -27,10 +27,11 @@ def main() -> int:
         assert batch.shape == (2, 2), batch.shape
         assert torch.isfinite(batch).all(), batch
         print(f"  {device}: dtw and dtw_batch ok")
-    path = torchdtw.dtw_path(torch.rand(8, 8))
-    assert path.ndim == 2, path.shape
-    assert path.shape[1] == 2, path.shape
-    print("  cpu: dtw_path ok")
+        path, cost = torchdtw.dtw_path(torch.rand(8, 8, device=device))
+        assert path.shape == (8, 8), path.shape
+        assert path[0, 0] and path[-1, -1], path
+        assert torch.isfinite(cost), cost
+        print(f"  {device}: dtw_path ok")
     return 0
 
 

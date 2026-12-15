@@ -50,7 +50,7 @@ def test_dtw_path_noncontiguous(x: int, y: int, low: float, high_minus_low: floa
     d = make_tensor((x, y), dtype=torch.float64, low=low, high=high_minus_low + low, noncontiguous=True)
     assert not d.is_contiguous()
     expected = torch.tensor(reference_path(reference_cost(d.numpy())), dtype=torch.long)
-    assert_equal(dtw_path(d), expected)
+    assert_equal(dtw_path(d)[0].nonzero(), expected)
 
 
 @settings(max_examples=50)

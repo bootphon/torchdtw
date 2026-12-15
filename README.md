@@ -7,7 +7,7 @@ pip install torchdtw
 ```
 
 Two variants are implemented: the exact DTW (`dtw`, `dtw_batch`, `dtw_path`), and
-soft-DTW (`soft_dtw`, `soft_dtw_batch`), its differentiable relaxation
+soft-DTW (`soft_dtw`, `soft_dtw_batch`, `soft_dtw_path`), its differentiable relaxation
 (Cuturi & Blondel, 2017) to use as a loss.
 
 This package requires PyTorch 2.10 or later. It is developed using the PyTorch
@@ -81,21 +81,32 @@ Requires ``n1 == n2``.
 ### `dtw_path`
 
 ```python
-dtw_path(distances)
+dtw_path(distances, sx=None, sy=None, *, normalize=True)
 ```
 
-Compute the DTW path of the given ``distances`` 2D tensor.
+Compute the DTW path and cost of a pair of sequences, or of each pair in a batch of independent pairs.
 
-No CUDA variant or batched implementation are provided for now. Use ``+inf`` to mask forbidden alignments.
-NaN distances are unsupported and give an unspecified path.
+The ``path`` is a boolean tensor of the same shape as ``distances``, with ``True`` on the cells of the
+warping path. A warping path only moves right, down, or diagonally.
+``path.nonzero()`` gives the indices ``(i, j)`` of a 2D path, from ``(0, 0)`` to ``(N - 1, M - 1)``,
+and ``(b, i, j)`` for 3D ``distances``, pair after pair. ``path.sum((-2, -1))`` gives the path lengths.
+With 3D ``distances``, only the ``(sx[b], sy[b])`` sub-block of each pair is read.
+Use ``+inf`` to mask forbidden alignments. NaN distances are unsupported and give an unspecified path.
 
 **Parameters:**
 
-- **distances** (<code>Tensor</code>) – A 2D tensor of shape (n, m) with the pairwise distances between two sequences.
+- **distances** (<code>Tensor</code>) – A 2D tensor of shape (N, M) with the pairwise distances between the frames of two sequences,
+or a 3D tensor of shape (B, N, M) for B independent pairs.
+- **sx** (<code>Tensor | None</code>) – An optional 1D integer tensor of shape (B,) with the lengths of the first sequences, at most N.
+Defaults to N. Only with 3D ``distances``.
+- **sy** (<code>Tensor | None</code>) – An optional 1D integer tensor of shape (B,) with the lengths of the second sequences, at most M.
+Defaults to M. Only with 3D ``distances``.
+- **normalize** (<code>bool</code>) – Whether to divide the cost by the length of the warping path.
 
 **Returns:**
 
-- <code>Tensor</code> – A 2D tensor of shape (*, 2) with the indices of the path, from (0, 0) to (n - 1, m - 1).
+- <code>tuple[Tensor, Tensor]</code> – A tuple ``(path, cost)``: ``path`` is a boolean tensor of the shape of ``distances``, ``False`` beyond
+the lengths and for empty pairs, and ``cost`` is the cost given by ``dtw``.
 
 ### `soft_dtw`
 
@@ -158,6 +169,38 @@ Defaults to s2.
 **Returns:**
 
 - <code>Tensor</code> – A 2D tensor of shape (n1, n2) with the costs.
+
+### `soft_dtw_path`
+
+```python
+soft_dtw_path(distances, sx=None, sy=None, *, gamma=1.0, bandwidth=-1, normalize=False)
+```
+
+Compute the soft-DTW expected alignment and cost of a pair of sequences, or of each pair in a batch.
+
+The soft-DTW has an expected alignment: the average of the boolean paths of ``dtw_path`` over all warping paths,
+each weighted by ``exp(-cost / gamma)``. Its values are in [0, 1], with 1 on the first and last cells of each pair,
+and 0 beyond the lengths and outside the band. Its sum is the expected path length.
+As ``gamma`` tends to 0, it tends to the path of ``dtw_path`` when the optimal path is unique.
+With 3D ``distances``, only the ``(sx[b], sy[b])`` sub-block of each pair is read.
+
+**Parameters:**
+
+- **distances** (<code>Tensor</code>) – A 2D tensor of shape (N, M) with the pairwise distances between the frames of two sequences,
+or a 3D tensor of shape (B, N, M) for B independent pairs. Must have a floating dtype.
+- **sx** (<code>Tensor | None</code>) – An optional 1D integer tensor of shape (B,) with the lengths of the first sequences, at most N.
+Defaults to N. Only with 3D ``distances``.
+- **sy** (<code>Tensor | None</code>) – An optional 1D integer tensor of shape (B,) with the lengths of the second sequences, at most M.
+Defaults to M. Only with 3D ``distances``.
+- **gamma** (<code>float</code>) – The smoothing parameter, positive.
+- **bandwidth** (<code>int</code>) – Width of the Sakoe-Chiba band, as in ``soft_dtw``. Negative values disable the band.
+- **normalize** (<code>bool</code>) – Whether to divide the cost of each pair by ``sx[b] + sy[b] - 1``, as in ``soft_dtw``. The
+expected alignment is not scaled.
+
+**Returns:**
+
+- <code>tuple[Tensor, Tensor]</code> – A tuple ``(alignment, cost)``: ``alignment`` is a tensor of the shape and dtype of ``distances``, and
+``cost`` is the cost given by ``soft_dtw``.
 
 
 <!-- /griffe -->
@@ -230,7 +273,7 @@ Ties between alignments break as diagonal <= left <= up.
 
 ### Dtypes
 
-| `distances` dtype | `dtw`, `dtw_batch`, `dtw_path` | `soft_dtw`, `soft_dtw_batch` |
+| `distances` dtype | `dtw`, `dtw_batch`, `dtw_path` | `soft_dtw`, `soft_dtw_batch`, `soft_dtw_path` |
 |---|---|---|
 | float32, float64 | Accumulated in the input dtype. | Accumulated in the input dtype. |
 | float16, bfloat16 | Accumulated in float32, cast back to the input dtype: an unnormalized cost beyond its range is `inf`. | Same. |
@@ -252,12 +295,12 @@ for both, and must be on the device of `distances`.
 | Case | CPU | CUDA |
 |---|---|---|
 | 2D `dtw` or `soft_dtw` with `n == 0` or `m == 0` | Empty pair: cost 0, as in the batch ops. | Same. |
-| `dtw_path` with `n == 0` or `m == 0` | Empty path, of shape (0, 2). | Same. |
+| `dtw_path` and `soft_dtw_path` on an empty pair | A path of the shape of `distances`, all False (zeros for `soft_dtw_path`), and cost 0. | Same. |
 | Empty batch: `n1 == 0`, `n2 == 0` or `B == 0` | Empty output. | Empty output. |
 | `s1 == 0` or `s2 == 0`, or a length <= 0 | Empty pair: cost 0, and gradient 0 for soft-DTW. | Same. |
 | A length larger than the padded size (`sx[i] > s1`) | Raises. | Device-side assert. |
 | A uint64 length >= 2^63 | Raises. | Device-side assert. |
-| A pair whose longest path has more than 65535 cells (`n + m - 1 > 65535` for `dtw`, `sx[i] + sy[j] - 1 > 65535` for the others) | No limit. | Raises when neither `sx` nor `sy` is given (checked on the padded sizes); device-side assert otherwise. |
+| A pair whose longest path has more than 65535 cells (`n + m - 1 > 65535` for 2D `dtw` and `dtw_path`, `sx[i] + sy[j] - 1 > 65535` for the others) | No limit. | Raises when neither `sx` nor `sy` is given (checked on the padded sizes); device-side assert otherwise. |
 | `n1` or `n2` above 2^31 - 1, or more than 2^31 - 1 pairs with `symmetric` | No limit. | Raises. |
 
 ### Values
@@ -275,6 +318,7 @@ for both, and must be on the device of `distances`.
 
 - `dtw`, `dtw_batch` and `dtw_path` are not differentiable: no gradient flows back to `distances`. Use soft-DTW for
   gradients.
+- `soft_dtw_path` returns the gradient of the unnormalized soft-DTW cost, but is not differentiable itself.
 - Soft-DTW gives no gradient (zeros) to the padding beyond `sx` and `sy`, to empty pairs, and with `symmetric` to
   the blocks it does not read.
 - Soft-DTW is differentiable once: its backward pass is not differentiable, so second-order derivatives through it
@@ -282,7 +326,6 @@ for both, and must be on the device of `distances`.
 
 ### Devices
 
-- `dtw_path` only has a CPU kernel: a CUDA input is copied to the host, and the path back to the device.
 - On Windows, torchdtw is built without CUDA support, and CUDA inputs raise.
 - The ROCm backend has the same edge cases as the CUDA backend.
 

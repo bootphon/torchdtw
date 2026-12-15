@@ -5,7 +5,7 @@ import torch
 from ._dtw import check_lengths_tensors
 from ._errors import RankError, SinglePairLengthsError, check_no_cuda_on_windows
 
-__all__ = ["soft_dtw", "soft_dtw_batch"]
+__all__ = ["soft_dtw", "soft_dtw_batch", "soft_dtw_path"]
 
 
 def _soft_dtw(
@@ -84,6 +84,68 @@ def soft_dtw(
     if distances.ndim != 3:
         raise RankError("2D or 3D", distances.ndim)
     return _soft_dtw(distances, 3, sx, sy, gamma=gamma, bandwidth=bandwidth, symmetric=False, normalize=normalize)
+
+
+def soft_dtw_path(
+    distances: torch.Tensor,
+    sx: torch.Tensor | None = None,
+    sy: torch.Tensor | None = None,
+    *,
+    gamma: float = 1.0,
+    bandwidth: int = -1,
+    normalize: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute the soft-DTW expected alignment and cost of a pair of sequences, or of each pair in a batch.
+
+    The soft-DTW has an expected alignment: the average of the boolean paths of ``dtw_path`` over all warping paths,
+    each weighted by ``exp(-cost / gamma)``. Its values are in [0, 1], with 1 on the first and last cells of each pair,
+    and 0 beyond the lengths and outside the band. Its sum is the expected path length.
+    As ``gamma`` tends to 0, it tends to the path of ``dtw_path`` when the optimal path is unique.
+    With 3D ``distances``, only the ``(sx[b], sy[b])`` sub-block of each pair is read.
+
+    :param distances: A 2D tensor of shape (N, M) with the pairwise distances between the frames of two sequences,
+        or a 3D tensor of shape (B, N, M) for B independent pairs. Must have a floating dtype.
+    :param sx: An optional 1D integer tensor of shape (B,) with the lengths of the first sequences, at most N.
+        Defaults to N. Only with 3D ``distances``.
+    :param sy: An optional 1D integer tensor of shape (B,) with the lengths of the second sequences, at most M.
+        Defaults to M. Only with 3D ``distances``.
+    :param gamma: The smoothing parameter, positive.
+    :param bandwidth: Width of the Sakoe-Chiba band, as in ``soft_dtw``. Negative values disable the band.
+    :param normalize: Whether to divide the cost of each pair by ``sx[b] + sy[b] - 1``, as in ``soft_dtw``. The
+        expected alignment is not scaled.
+    :returns: A tuple ``(alignment, cost)``: ``alignment`` is a tensor of the shape and dtype of ``distances``, and
+        ``cost`` is the cost given by ``soft_dtw``.
+    """
+    ndim = distances.ndim
+    if ndim == 2 and (sx is not None or sy is not None):
+        raise SinglePairLengthsError
+    if ndim not in {2, 3}:
+        raise RankError("2D or 3D", ndim)
+    check_no_cuda_on_windows(distances)
+    pairs = distances.detach().unsqueeze(0) if ndim == 2 else distances.detach()
+    cost, R = torch.ops.torchdtw.soft_dtw.default(
+        pairs,
+        sx,
+        sy,
+        gamma,
+        bandwidth,
+        symmetric=False,
+        keep_R=True,
+        normalize=normalize,
+    )
+    alignment = torch.ops.torchdtw.soft_dtw_backward.default(
+        torch.ones_like(cost),
+        pairs,
+        R,
+        sx,
+        sy,
+        gamma,
+        symmetric=False,
+        normalize=False,
+    )
+    if ndim == 2:
+        return alignment[0], cost[0]
+    return alignment, cost
 
 
 def soft_dtw_batch(
